@@ -1014,6 +1014,23 @@ export function createCdpBackend(
         return false;
       }
     },
+    async discardAuthGates(origin) {
+      const keys = new Set<string>();
+      for (const [key, kept] of keptGates) if (urlOrigin(kept.target) === origin) keys.add(key);
+      const reused = reuseKeys.get(origin);
+      if (reused !== undefined) keys.add(reused);
+      const pages = new Map<string, Page | undefined>();
+      for (const key of keys) {
+        pages.set(key, keptGates.get(key)?.page ?? (key === reused ? reuseTabs.get(origin) : undefined));
+      }
+      for (const [key, page] of pages) {
+        keptGates.delete(key);
+        forgetTab(origin, key);
+        log(`${origin}: no sign-in under way; closing tab ${key}`);
+        if (page && !page.isClosed()) await page.close().catch(() => {});
+        else await transport.closeTab?.(key).catch(() => {});
+      }
+    },
     async watchAuthGate(origin, onExit, resume = false, check) {
       const currentBrowser = browser;
       if (!currentBrowser?.connected) return undefined;

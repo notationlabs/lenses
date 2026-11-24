@@ -38,6 +38,10 @@ export function createAuthLeases(watch: Watch) {
     retain(origin: string): void {
       owners.set(origin, (owners.get(origin) ?? 0) + 1);
     },
+    /** Whether a call still holds, or waits at, the origin's sign-in. */
+    busy(origin: string): boolean {
+      return groups.has(origin) || (owners.get(origin) ?? 0) > 0;
+    },
     close(origin: string): void {
       const count = owners.get(origin) ?? 0;
       if (count <= 1) owners.delete(origin);

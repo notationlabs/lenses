@@ -18,6 +18,7 @@
  */
 
 import type { DebuggerSession, Debuggee, Tab } from "./protocol.js";
+import { closeOutsideChrome, type CloseOutside } from "./close-outside.js";
 
 export type CDPMessage = {
   id?: number;
@@ -129,9 +130,16 @@ export class BrowserModel {
   private _log: (message: string) => void;
   private _onTabLink: (tabId: number, link: TabLink) => void = () => {};
 
-  constructor(sendToExtension: SendCommand, log: (message: string) => void = () => {}) {
+  private _closeOutside: CloseOutside;
+
+  constructor(
+    sendToExtension: SendCommand,
+    log: (message: string) => void = () => {},
+    closeOutside: CloseOutside = closeOutsideChrome
+  ) {
     this._sendToExtension = sendToExtension;
     this._log = log;
+    this._closeOutside = closeOutside;
   }
 
   onTabLinkChange(listener: (tabId: number, link: TabLink) => void): void {
@@ -204,9 +212,23 @@ export class BrowserModel {
    */
   async closeTab(tabId: number): Promise<void> {
     this._log(`close tab ${tabId}`);
-    await this._removeTab(tabId).catch((error) => {
-      this._log(`close tab ${tabId} failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    try {
+      await this._removeTab(tabId);
+      return;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/not owned by this client/.test(message)) {
+        this._log(`close tab ${tabId} failed: ${message}`);
+        return;
+      }
+    }
+    // The extension gave the tab up with an earlier connection; ask Chrome itself.
+    try {
+      const outcome = await this._closeOutside(tabId);
+      this._log(`close tab ${tabId} outside the extension: ${outcome}`);
+    } catch (error) {
+      this._log(`close tab ${tabId} outside the extension failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private _blockedBy(state: TabState): string {

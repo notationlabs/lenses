@@ -286,6 +286,25 @@ describe("Playwright CDP relay", () => {
     expect(commands.some((c) => c.method === "chrome.tabs.remove")).toBe(false);
   });
 
+  it("asks Chrome to close a tab the extension gave up with an earlier connection", async () => {
+    const outside: number[] = [];
+    const model = new BrowserModel(
+      async (method) => {
+        if (method === "chrome.tabs.remove") throw new Error("Tab 7 is not owned by this client");
+        return undefined;
+      },
+      () => {},
+      async (tabId) => {
+        outside.push(tabId);
+        return "closed";
+      }
+    );
+
+    await model.closeTab(7);
+
+    expect(outside).toEqual([7]);
+  });
+
   it("closes a handed-over tab it cannot attach, so no broker leaves it idle", async () => {
     const commands: { method: string; params: any }[] = [];
     const model = new BrowserModel(async (method, params) => {

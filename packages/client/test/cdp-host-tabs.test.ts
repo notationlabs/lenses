@@ -978,6 +978,21 @@ describe("tabs the debugger loses", () => {
     expect(next.created).toBe(true);
   });
 
+  it("closes a kept sign-in tab when no sign-in is under way", async () => {
+    const chrome = relayChrome();
+    const host = createCdpBackend(() => {}, chrome.transport as never);
+    const first = await host.bind(reuse(`${origin}/login`));
+    await host.finish(first, "keep");
+    expect(await host.findAuthGate(origin)).toBeDefined();
+
+    await host.discardAuthGates!(origin);
+
+    expect(chrome.tabs.get("100")!.closed).toBe(true);
+    expect(await host.findAuthGate(origin)).toBeUndefined();
+    const next = await host.bind(reuse());
+    expect(next.created).toBe(true);
+  });
+
   it("closes a reused tab once it has been detached too long and no wait watches it", async () => {
     const chrome = relayChrome();
     const closed: string[] = [];

@@ -69,6 +69,8 @@ export interface BrokerOrchestrator {
     resume?: boolean,
     check?: SignInCheck
   ): Promise<{ update(expiresAt: number, count: number): void; dispose(): void } | undefined>;
+  /** Close the origin's sign-in and reused tabs once no sign-in is under way there. */
+  discardAuthGates(origin: string): Promise<void>;
 }
 
 /**
@@ -435,6 +437,10 @@ export function createBrokerOrchestrator(
 
   return {
     busy: () => backgroundCall,
+    async discardAuthGates(origin) {
+      if (!backend.available()) return;
+      await backend.discardAuthGates?.(origin).catch(() => {});
+    },
     async watchAuthGate(origin, target, onExit, resume = false, check) {
       if (backend.available() && (resume || await backend.findAuthGate(origin))) {
         // A multi-page login can move the kept tab before the retry finishes.

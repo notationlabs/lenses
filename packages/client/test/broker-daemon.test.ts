@@ -32,12 +32,17 @@ function fakeBackend(): CdpBackend {
   } as unknown as CdpBackend;
 }
 
-function fakeOrchestrator(handle: Handle): BrokerOrchestrator & { handled: Work[] } {
+function fakeOrchestrator(handle: Handle): BrokerOrchestrator & { handled: Work[]; discarded: string[] } {
   const handled: Work[] = [];
+  const discarded: string[] = [];
   return {
     handled,
+    discarded,
     busy: () => undefined,
     watchAuthGate: async () => undefined,
+    discardAuthGates: async (origin) => {
+      discarded.push(origin);
+    },
     handle: async (message, emit) => {
       handled.push(message);
       await handle(message, emit);
@@ -167,6 +172,48 @@ describe("broker per-call loop", () => {
       kind: "error",
       message: expect.stringContaining("backend exploded"),
     }));
+  });
+
+  it("closes the site's sign-in tabs when a call with no sign-in wait finds it signed out", async () => {
+    const orchestrator = await start(async (message, emit) => {
+      emit({ type: "result", id: message.id, result: { kind: "outcome", name: "needs_auth", value: null, resolver: "dom" } });
+    });
+    const caller = await client();
+
+    caller.send(writeCall("signed-out"));
+
+    await vi.waitFor(() => expect(result(caller, "signed-out")).toBeDefined());
+    await vi.waitFor(() => expect(orchestrator.discarded).toEqual(["https://example.com"]));
+  });
+
+  it("closes the site's sign-in tabs when a sign-in wait runs out", async () => {
+    const orchestrator = await start(async (message, emit) => {
+      emit({
+        type: "result",
+        id: message.id,
+        authReplaySafe: true,
+        result: { kind: "outcome", name: "needs_auth", value: null, resolver: "dom" },
+      });
+    });
+    const caller = await client();
+
+    caller.send({ ...writeCall("waits"), authLeaseMs: 300 });
+
+    await vi.waitFor(() => expect(result(caller, "waits")).toBeDefined(), { timeout: 5_000 });
+    await vi.waitFor(() => expect(orchestrator.discarded).toEqual(["https://example.com"]));
+  });
+
+  it("leaves the site's tabs alone after a call that read it", async () => {
+    const orchestrator = await start(async (message, emit) => {
+      emit({ type: "result", id: message.id, result: { kind: "value", value: null, resolver: "dom" } });
+    });
+    const caller = await client();
+
+    caller.send(writeCall("read"));
+
+    await vi.waitFor(() => expect(result(caller, "read")).toBeDefined());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(orchestrator.discarded).toEqual([]);
   });
 
   it("clamps an observe wait to the call's deadline", async () => {

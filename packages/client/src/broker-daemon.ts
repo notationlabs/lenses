@@ -376,6 +376,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (frame.type === "result") answered = true;
       send(client, frame);
     };
+    // The origin whose sign-in tabs to close when the call ends: its wait ran
+    // out, or a call with no wait found the site signed out.
+    let discardAt: string | undefined;
     void (async () => {
       // The execution deadline covers the first attempt; the sign-in lease
       // begins only when that attempt actually returns needs_auth.
@@ -386,6 +389,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       // Where the sign-in tab was when a retry last did browser work.
       const retryState: AuthRetryState = {};
       let authOutcome: Extract<BrokerFrame, { type: "result" }> | undefined;
+      const originOf = (call: typeof message) => {
+        if (call.type !== "call") return undefined;
+        try { return urlOrigin(expandUrl(call.spec.url, call.params)); } catch { return undefined; }
+      };
       for (;;) {
         queuedCalls++;
         broadcastStatus();
@@ -458,7 +465,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
                     frame.result.kind === "outcome" && frame.result.name === "needs_auth" && frame.authReplaySafe) {
                   authExpiresAt ||= Date.now() + authLeaseMs;
                   intercepted = frame;
-                } else reply(frame);
+                } else {
+                  if (frame.type === "result" && authLeaseMs === 0 &&
+                      frame.result.kind === "outcome" && frame.result.name === "needs_auth") {
+                    discardAt = originOf(message);
+                  }
+                  reply(frame);
+                }
               },
               { authRetry: attempt > 0, retry: retryState }
             );
@@ -498,6 +511,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         }
         if (reason === "cancelled" || reason === "expired" ||
             client.readyState !== WebSocket.OPEN || Date.now() >= authExpiresAt) {
+          if (reason === "expired" || (reason !== "cancelled" && Date.now() >= authExpiresAt)) discardAt = origin;
           if (client.readyState === WebSocket.OPEN) reply(authOutcome);
           return;
         }
@@ -508,6 +522,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           await sleep(Math.min(1_000, Math.max(0, authExpiresAt - Date.now())), undefined,
             { signal: cancelled.signal }).catch(() => {});
           if (cancelled.signal.aborted || Date.now() >= authExpiresAt) {
+            if (!cancelled.signal.aborted) discardAt = origin;
             if (client.readyState === WebSocket.OPEN) reply(authOutcome);
             return;
           }
@@ -528,6 +543,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }).finally(() => {
       if (authOrigin) authLeases.close(authOrigin);
       client.off("close", onClose);
+      // Another call may still be waiting for the user to sign in there; its
+      // tab stays. Checked again in the queue, which a new wait may join first.
+      const discard = discardAt;
+      if (discard !== undefined && !authLeases.busy(discard)) {
+        void requestQueue.run(async () => {
+          if (!authLeases.busy(discard)) await orchestrator.discardAuthGates(discard);
+        }).catch(() => {});
+      }
       endWork();
     });
   }

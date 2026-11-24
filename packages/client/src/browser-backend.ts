@@ -209,6 +209,12 @@ export interface BrowserBackend {
   hasOpenTarget?(target: string, choice?: TabChoice): Promise<boolean>;
   /** Show a sign-in tab for a needs_auth result, including HTTP-only calls. */
   openAuthGate?(origin: string, target: string): Promise<boolean>;
+  /**
+   * Close the origin's sign-in tabs and its reused tab, and forget them: no
+   * sign-in is under way, so nothing should be left open on the site's login
+   * pages. The next call opens a tab of its own.
+   */
+  discardAuthGates?(origin: string): Promise<void>;
   /** Subscribe to the kept tab without navigating it. Dispose removes the prompt. */
   watchAuthGate?(
     origin: string,
