@@ -9,12 +9,25 @@ const raised = vi.hoisted(() => ({ order: [] as string[] }));
 vi.mock("../src/launch-browser.js", () => ({ raiseChrome: async () => { raised.order.push("chrome"); } }));
 
 import { createCdpBackend, sameSite } from "../src/cdp-host.js";
-import { TabClosed, TabDisconnected } from "../src/browser-backend.js";
-import { createAuthLeases } from "../src/auth-leases.js";
+import { SignInRequired, TabClosed, TabDisconnected } from "../src/browser-backend.js";
+import { createAuthLeases, createBrokerAuthLeases } from "../src/auth-leases.js";
 import { createBrokerOrchestrator } from "../src/broker-orchestrator.js";
 import type { TabLink } from "../src/playwright-relay/browser-model.js";
 
 const origin = "https://bank.example";
+
+/**
+ * A site that sends any page but its sign-in page to the sign-in page while
+ * the profile is signed out. `served` lists every page the site was asked for.
+ */
+class BankSite {
+  signedIn = false;
+  served: string[] = [];
+  /** The pages a load of `url` passes through: the site redirects before it renders. */
+  hops(url: string): string[] {
+    return this.signedIn || url.includes("/login") ? [url] : [url, `${origin}/login`];
+  }
+}
 
 /** A tab whose session lives in the document: any load or reload signs it out. */
 class SpaPage extends EventEmitter {
@@ -34,7 +47,32 @@ class SpaPage extends EventEmitter {
   mainFrame() { return this; }
   async title() { return "Bank"; }
   async bringToFront() { this.foregrounded += 1; raised.order.push("tab"); }
-  async goto(url: string) { this.loads.push(url); this.currentUrl = url; this.booting = true; }
+  /** With a site, each load asks it for pages and follows its redirects. */
+  site: BankSite | undefined;
+  interception = false;
+  async setRequestInterception(on: boolean) { this.interception = on; }
+  async goto(url: string) {
+    this.loads.push(url);
+    const hops = this.site?.hops(url) ?? [url];
+    for (const hop of hops) {
+      if (this.interception && (await this.intercept(hop)) === "abort") throw new Error(`net::ERR_ABORTED at ${hop}`);
+      this.site?.served.push(hop);
+    }
+    this.currentUrl = hops.at(-1)!;
+    this.booting = true;
+  }
+  /** Puppeteer's request interception: a "request" event the listener must continue or abort. */
+  private intercept(url: string): Promise<"abort" | "continue"> {
+    return new Promise((resolve) => {
+      this.emit("request", {
+        url: () => url,
+        isNavigationRequest: () => true,
+        frame: () => this,
+        abort: async () => resolve("abort"),
+        continue: async () => resolve("continue"),
+      });
+    });
+  }
   async reload() { this.reloads += 1; }
   /** Selectors the rendered page currently matches. */
   present = new Set<string>();
@@ -598,7 +636,7 @@ describe("tabs the debugger loses", () => {
    * group, its page object goes away, and re-attaching fails until the frame
    * is gone.
    */
-  function relayChrome() {
+  function relayChrome(site?: BankSite) {
     const tabs = new Map<string, SpaPage>();
     const keys = new WeakMap<SpaPage, string>();
     const links = new Map<string, TabLink>();
@@ -614,6 +652,7 @@ describe("tabs the debugger loses", () => {
       version: async () => "Chrome/144.0.0.0",
       newPage: vi.fn(async () => {
         const page = new SpaPage(() => browser);
+        page.site = site;
         const key = String(nextId++);
         tabs.set(key, page);
         keys.set(page, key);
@@ -626,6 +665,7 @@ describe("tabs the debugger loses", () => {
     /** The debugger has the tab again: Puppeteer hands out a new page object for it. */
     const reconnect = (key: string) => {
       const after = new SpaPage(() => browser);
+      after.site = site;
       after.currentUrl = tabs.get(key)!.currentUrl;
       tabs.set(key, after);
       keys.set(after, key);
@@ -1006,5 +1046,90 @@ describe("tabs the debugger loses", () => {
     expect(chrome.tabs.get("101")!.loads).toEqual([target]);
     expect(chrome.tabs.get("101")!.foregrounded).toBe(1);
     replaced!.dispose();
+  });
+
+  describe("a sign-in tab a password manager's frame detached", () => {
+    const target = `${origin}/account-summary`;
+    const needsUser = async ({ url }: { url: string }) => url.includes("/login");
+    const login = `${origin}/login`;
+
+    /** A keep-alive lands on the sign-in page, and the user focuses its password field. */
+    async function lostSignIn() {
+      const site = new BankSite();
+      const chrome = relayChrome(site);
+      const host = createCdpBackend(() => {}, chrome.transport as never);
+      const first = await host.bind({ ...reuse(target), holdAt: needsUser });
+      expect(chrome.tabs.get("100")!.currentUrl).toBe(login);
+      await host.finish(first, "keep", "needs_auth");
+      chrome.detach("100");
+      chrome.retryFails("100");
+      return { site, chrome, host, servedBefore: site.served.length };
+    }
+    const signInPagesServed = (site: BankSite, from: number) =>
+      site.served.slice(from).filter((url) => url.includes("/login"));
+
+    it("ends the wait from a background tab once the user signs in, without waiting for the lost tab", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const { site, chrome, host, servedBefore } = await lostSignIn();
+        const leases = createBrokerAuthLeases(createBrokerOrchestrator(host));
+        const startedAt = Date.now();
+        // As the broker does: wait, polling each second, until the wait ends.
+        leases.retain(origin);
+        const waitForSignIn = async () => {
+          for (let resume = false; ; resume = true) {
+            const reason = await leases.wait(origin, target, startedAt + 15 * 60_000, undefined, resume, { target, needsUser });
+            if (reason !== "poll") return reason;
+          }
+        };
+        const waiting = waitForSignIn();
+
+        // The wait checks straight away from a tab of its own. The site is
+        // signed out, so the check stops before the sign-in page is asked for.
+        await vi.waitFor(() => expect(chrome.tabs.get("101")?.loads).toEqual([target]));
+        expect(signInPagesServed(site, servedBefore)).toEqual([]);
+        expect(chrome.tabs.get("101")!.foregrounded).toBe(0);
+
+        // The user signs in on the lost tab; the next check finds the session.
+        site.signedIn = true;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await waiting).toBe("moved");
+        expect(Date.now() - startedAt).toBeLessThan(15_000);
+        expect(signInPagesServed(site, servedBefore)).toEqual([]);
+        leases.close(origin);
+
+        // The retry reads the checked tab, which is now the site's reused tab.
+        expect(await host.findAuthGate(origin, needsUser)).toBeUndefined();
+        expect(await host.hasOpenTarget(target, { reuse: true })).toBe(true);
+        const retry = await host.bind({ ...reuse(target), existingOnly: true });
+        expect(retry.tab).toBe("t101");
+        expect(retry.created).toBe(false);
+        expect(chrome.browser.newPage).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("answers a keep-alive with the site's real state from a tab of its own", async () => {
+      const { site, chrome, host, servedBefore } = await lostSignIn();
+
+      // Still signed out: the call reports it, and the sign-in page is never asked for.
+      const failure = await host.bind({ ...reuse(target), holdAt: needsUser }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(SignInRequired);
+      expect(failure).toMatchObject({ url: login });
+      expect(chrome.tabs.get("101")!.closed).toBe(true);
+      expect(signInPagesServed(site, servedBefore)).toEqual([]);
+
+      // Signed in: the call reads the site in a new tab, and later calls reuse it.
+      site.signedIn = true;
+      const signedIn = await host.bind({ ...reuse(target), holdAt: needsUser });
+      expect(signedIn).toMatchObject({ tab: "t102", created: true });
+      expect(chrome.tabs.get("102")!.currentUrl).toBe(target);
+      expect(chrome.tabs.get("102")!.interception).toBe(false);
+      await host.finish(signedIn, "close-if-created");
+      const next = await host.bind({ ...reuse(target), holdAt: needsUser });
+      expect(next).toMatchObject({ tab: "t102", created: false });
+      expect(chrome.browser.newPage).toHaveBeenCalledTimes(3);
+    });
   });
 });

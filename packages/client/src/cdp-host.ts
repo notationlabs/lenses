@@ -1,4 +1,4 @@
-import type { Browser, Page } from "puppeteer-core";
+import type { Browser, HTTPRequest, Page } from "puppeteer-core";
 import { clearAuthBanners, showAuthBanner } from "./auth-banner.js";
 import { raiseChrome } from "./launch-browser.js";
 import { createPageCaptures, MAX_BODY_BYTES } from "./page-captures.js";
@@ -26,9 +26,10 @@ import type {
   InterceptDelta,
   SnapshotOptions,
   BackendInfo,
+  SignInCheck,
   TabChoice,
 } from "./browser-backend.js";
-import { AuthPageUnavailable, TabClosed, TabDisconnected } from "./browser-backend.js";
+import { AuthPageUnavailable, SignInRequired, TabClosed, TabDisconnected } from "./browser-backend.js";
 import type { TabLink } from "./playwright-relay/browser-model.js";
 
 /** How long a page stays stopped from saving files after a file lens call. */
@@ -36,10 +37,15 @@ const DOWNLOAD_GUARD_GRACE_MS = 5_000;
 /** How often a sign-in wait tries to re-attach a tab a password manager's frame blocks. */
 const SIGN_IN_RETRY_MS = 3_000;
 /**
- * How long a reused tab may stay detached before a call that no sign-in wait
- * covers stops answering from it and opens a tab of its own.
+ * How long after the debugger loses a sign-in or reuse tab Lenses assumes the
+ * user may still be signing in there. Until then, a call checks the sign-in
+ * from a tab of its own without loading the site's sign-in pages. After it, a
+ * call that no sign-in wait covers leaves the lost tab behind.
  */
-const DETACHED_REUSE_LIMIT_MS = 5 * 60_000;
+const LOST_SIGN_IN_MS = 5 * 60_000;
+/** How often a sign-in wait on a detached tab checks the sign-in from another tab. */
+const SIGN_IN_CHECK_MS = 10_000;
+const SIGN_IN_CHECK_LOAD_MS = 15_000;
 /** How long a re-found tab gets to answer a trivial evaluate before it is attached afresh. */
 const ANSWER_TIMEOUT_MS = 3_000;
 const CONNECT_WINDOW_MS = 45_000;
@@ -556,6 +562,143 @@ export function createCdpBackend(
     }
   }
 
+  /**
+   * A sign-in or reuse tab of the origin that the debugger lost less than
+   * LOST_SIGN_IN_MS ago. The user may be signing in there, and Lenses cannot
+   * see where the tab is: the Playwright Extension stops reporting a tab's URL
+   * once an attach has failed. The tab is recorded as a detached gate, so a
+   * sign-in wait watches it.
+   */
+  function lostSignInTab(origin: string): string | undefined {
+    const keys = new Set<string>();
+    for (const [key, kept] of keptGates) if (urlOrigin(kept.target) === origin) keys.add(key);
+    const reused = reuseKeys.get(origin);
+    if (reused !== undefined) keys.add(reused);
+    for (const key of keys) {
+      const link = transport.tabLink?.(key);
+      if (link?.state !== "disconnected") continue;
+      if (link.detachedAt !== undefined && Date.now() - link.detachedAt >= LOST_SIGN_IN_MS) continue;
+      if (!keptGates.has(key)) {
+        const url = reuseTabs.get(origin)?.url() ?? origin;
+        keptGates.set(key, { page: reuseTabs.get(origin), target: url, keptUrl: url, detached: true });
+      }
+      return key;
+    }
+    return undefined;
+  }
+
+  /**
+   * A tab Lenses controls has found the origin signed in, so it takes over from
+   * the lost tab: as the origin's reused tab if the lost tab was that, and,
+   * with `gate`, as the sign-in gate a waiting call's retry reads.
+   */
+  function replaceLostTab(origin: string, lost: string, page: Page, { reuse = false, gate = false } = {}): void {
+    const kept = keptGates.get(lost);
+    const wasReused = reuseKeys.get(origin) === lost;
+    forgetTab(origin, lost);
+    if (reuse || wasReused) rememberReuse(origin, page);
+    // The tab never was at a sign-in page, so an auth retry finds it has left
+    // the gate: the retry may reload it, and it blocks no other call.
+    if (gate) keptGates.set(gateKeyOf(page), { page, target: kept?.target ?? page.url(), keptUrl: "about:blank" });
+    log(`${origin}: signed in; tab ${tabIdFor(page) ?? "(unnamed)"} replaces tab t${lost}, which is detached from the debugger`);
+  }
+
+  /**
+   * Stop the page's main frame from loading a page `needsUser` matches. Each
+   * such request is aborted before it is sent, so the site never renders a
+   * sign-in step for it. A site that asks for different characters of a
+   * secret on each sign-in page (HL's login-step-two) would otherwise reject
+   * what the user types in the lost tab.
+   */
+  async function guardSignIn(
+    page: Page,
+    needsUser: SignInCheck["needsUser"]
+  ): Promise<{ blocked(): string | undefined; disarm(): Promise<void> }> {
+    let blocked: string | undefined;
+    const onRequest = (request: HTTPRequest) => {
+      void (async () => {
+        const main = request.isNavigationRequest() && request.frame() === page.mainFrame();
+        if (main && (await needsUser({ url: request.url(), title: "" }))) {
+          blocked ??= request.url();
+          await request.abort("aborted").catch(() => {});
+        } else {
+          await request.continue().catch(() => {});
+        }
+      })();
+    };
+    page.on("request", onRequest);
+    await page.setRequestInterception(true);
+    return {
+      blocked: () => blocked,
+      async disarm() {
+        page.off("request", onRequest);
+        await page.setRequestInterception(false).catch(() => {});
+      },
+    };
+  }
+
+  /**
+   * Whether a tab Lenses controls reaches the lens URL without the site
+   * sending it to a sign-in page. The tab shares the profile's cookies.
+   */
+  async function checkSignIn(page: Page, check: SignInCheck): Promise<"signed-in" | { signInUrl: string } | undefined> {
+    const guard = await guardSignIn(page, check.needsUser);
+    try {
+      await settle(page.goto(check.target, { waitUntil: "load", timeout: SIGN_IN_CHECK_LOAD_MS }));
+    } catch {
+      // An aborted sign-in page fails the load; the guard says why.
+    } finally {
+      await guard.disarm();
+    }
+    const blocked = guard.blocked();
+    if (blocked !== undefined) return { signInUrl: blocked };
+    const url = page.url();
+    if (urlOrigin(url) !== urlOrigin(check.target)) return undefined;
+    return (await check.needsUser({ url, title: "" })) ? { signInUrl: url } : "signed-in";
+  }
+
+  /**
+   * Bind a call while the origin's sign-in tab is detached from the debugger.
+   * The lost tab does not stand in for the site's sign-in state: the call
+   * loads its target in a background tab of its own, under guardSignIn, so a
+   * sign-in under way in the lost tab is left alone. When the site sends the
+   * load to a sign-in page, the tab is closed and the call reports the site
+   * signed out (SignInRequired).
+   */
+  async function bindBesideLostTab(current: Browser, request: BindRequest, lost: string): Promise<CdpSession> {
+    const target = request.target!;
+    const origin = urlOrigin(target);
+    log(`${origin}: tab t${lost} is detached from the debugger; checking the sign-in from a tab of its own`);
+    const page = await openPage(current);
+    transport.recordEvent?.("Call tab opened");
+    await prepareCall(page, request);
+    resetCaptures(page);
+    const guard = await guardSignIn(page, request.holdAt!);
+    let failure: unknown;
+    try {
+      await loadBound(current, page, target, request);
+    } catch (error) {
+      failure = error;
+    } finally {
+      await guard.disarm();
+    }
+    const blocked = guard.blocked();
+    if (blocked !== undefined) {
+      log(`${origin}: signed out; the site sent the call to ${blocked}`);
+      await closeCreated(page);
+      throw new SignInRequired(blocked);
+    }
+    if (failure !== undefined) {
+      if (!(failure instanceof TabDisconnected)) await closeCreated(page);
+      throw failure;
+    }
+    replaceLostTab(origin, lost, page, { reuse: request.reuse === true });
+    return makeSession(page, true, true, target, request.loadTimeoutMs, undefined, {
+      pinned: request.reuse === true,
+      inPage: request.inPage,
+    });
+  }
+
   function rememberReuse(origin: string, page: Page): void {
     reuseTabs.set(origin, page);
     const key = transport.tabKey?.(page);
@@ -604,7 +747,7 @@ export function createCdpBackend(
     // tab the debugger lost long ago is left behind, so the call can see the
     // site in a tab of its own.
     if (recorded !== undefined && link?.state === "disconnected" && !watchedGateOrigins.has(origin) &&
-        link.detachedAt !== undefined && Date.now() - link.detachedAt >= DETACHED_REUSE_LIMIT_MS) {
+        link.detachedAt !== undefined && Date.now() - link.detachedAt >= LOST_SIGN_IN_MS) {
       log(`reuse ${origin}: tab ${recorded} has been detached from the debugger since ${new Date(link.detachedAt).toISOString()}; leaving it behind`);
       forgetTab(origin, recorded);
       recorded = undefined;
@@ -856,7 +999,7 @@ export function createCdpBackend(
         return false;
       }
     },
-    async watchAuthGate(origin, onExit, resume = false) {
+    async watchAuthGate(origin, onExit, resume = false, check) {
       const currentBrowser = browser;
       if (!currentBrowser?.connected) return undefined;
       let entry: { key: string; kept: KeptGate; page: Page | "detached" } | undefined;
@@ -875,6 +1018,39 @@ export function createCdpBackend(
       let moveTimer: ReturnType<typeof setTimeout> | undefined;
       let mounted: { page: Page; prompt?: { update(expiresAt: number, count: number): void; dispose(): void }; unmount(): void } | undefined;
       const exit = (reason: "moved" | "closed") => { if (!disposed) onExit(reason); };
+      // While the tab is detached, a tab Lenses controls checks the sign-in:
+      // straight away, then every SIGN_IN_CHECK_MS until the wait ends.
+      let checkPage: Page | undefined;
+      let checkTimer: ReturnType<typeof setTimeout> | undefined;
+      let checking = false;
+      const checkFromAnotherTab = async () => {
+        if (!check || checking || disposed || transport.tabLink?.(key)?.state !== "disconnected") return;
+        checking = true;
+        clearTimeout(checkTimer);
+        try {
+          const page = usable(checkPage, currentBrowser) ? checkPage : await openPage(currentBrowser);
+          if (page !== checkPage) transport.recordEvent?.("Sign-in check tab opened");
+          checkPage = page;
+          if (disposed) {
+            await closeCreated(page);
+            return;
+          }
+          const found = await checkSignIn(page, check);
+          if (disposed) return;
+          if (found === "signed-in") {
+            checkPage = undefined;
+            replaceLostTab(origin, key, page, { gate: true });
+            exit("moved");
+            return;
+          }
+          log(`sign-in tab t${key} is detached from the debugger; ${origin} is ${found ? `signed out (sent to ${found.signInUrl})` : "unreachable"} from another tab`);
+        } catch (error) {
+          log(`could not check the sign-in for ${origin} from another tab: ${errorMessage(error)}`);
+        } finally {
+          checking = false;
+        }
+        if (!disposed) checkTimer = setTimeout(() => void checkFromAnotherTab(), SIGN_IN_CHECK_MS);
+      };
       // The banner's removal fails while the debugger is detached; clear it
       // from the re-attached page before the retry, which repaints if needed.
       const reattached = () => {
@@ -894,6 +1070,7 @@ export function createCdpBackend(
         mounted?.unmount();
         if (state === "disconnected") {
           log(`sign-in tab t${key} detached from the debugger; still waiting`);
+          void checkFromAnotherTab();
           return;
         }
         if (state === "connected") reattached();
@@ -967,6 +1144,7 @@ export function createCdpBackend(
         // The link may have changed while this watch was being set up.
         const state = transport.tabLink?.(key)?.state;
         if (state !== "disconnected") queueMicrotask(() => state === "connected" ? reattached() : exit("closed"));
+        else void checkFromAnotherTab();
       }
       return {
         update(expiresAt, count) {
@@ -975,6 +1153,8 @@ export function createCdpBackend(
         dispose() {
           disposed = true;
           clearTimeout(moveTimer);
+          clearTimeout(checkTimer);
+          if (checkPage) void closeCreated(checkPage);
           watchedGateOrigins.delete(origin);
           mounted?.unmount();
           unlisten?.();
@@ -1138,6 +1318,12 @@ export function createCdpBackend(
     },
     async bind(request: BindRequest) {
       const current = await ensureBrowser(() => {});
+      // A wait on the origin checks the sign-in itself (watchAuthGate).
+      if (request.target !== undefined && request.tab === undefined && !request.existingOnly && request.holdAt &&
+          !watchedGateOrigins.has(urlOrigin(request.target))) {
+        const lost = lostSignInTab(urlOrigin(request.target));
+        if (lost !== undefined) return await bindBesideLostTab(current, request, lost);
+      }
       const chosen = await chooseTab(current, request);
       if (chosen) {
         await prepareCall(chosen, request);

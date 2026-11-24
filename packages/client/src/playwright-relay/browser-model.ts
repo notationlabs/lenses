@@ -58,7 +58,32 @@ type TabState = {
   removalTimer?: ReturnType<typeof setTimeout>;
   /** A tab handed over by a retiring broker: attach it only if it is still this target. */
   expectedTargetId?: string;
+  /**
+   * The last other extension whose frame the tab's debugger events showed.
+   * Chrome's attach error ("...of different extension") does not name it.
+   */
+  extensionFrame?: string;
 };
+
+const EXTENSION_URL = /^chrome-extension:\/\/([a-p]{32})\//;
+
+/** The extension id in a debugger event's frame, target or request URL, if any. */
+function extensionInEvent(method: string, params: any): string | undefined {
+  const urls: unknown[] = method === "Network.requestWillBeSent"
+    ? [params?.request?.url, params?.documentURL]
+    : method === "Page.frameNavigated"
+      ? [params?.frame?.url]
+      : method === "Target.attachedToTarget" || method === "Target.targetInfoChanged"
+        ? [params?.targetInfo?.url]
+        : method === "Page.frameRequestedNavigation" || method === "Page.frameStartedNavigating"
+          ? [params?.url]
+          : [];
+  for (const url of urls) {
+    const id = typeof url === "string" ? EXTENSION_URL.exec(url)?.[1] : undefined;
+    if (id) return id;
+  }
+  return undefined;
+}
 
 /**
  * Where a Chrome tab stands with this relay. Chrome detaches the debugger
@@ -165,8 +190,15 @@ export class BrowserModel {
       this._log(`reattached tab ${tabId}`);
     } catch (error) {
       state.lastError = error instanceof Error ? error.message : String(error);
-      this._log(`reattach tab ${tabId} failed: ${state.lastError}`);
+      this._log(`reattach tab ${tabId} failed: ${state.lastError}${this._blockedBy(state)}`);
     }
+  }
+
+  private _blockedBy(state: TabState): string {
+    if (!state.lastError?.includes("different extension")) return "";
+    return state.extensionFrame
+      ? ` (the last frame from another extension seen in the tab was chrome-extension://${state.extensionFrame})`
+      : " (Chrome does not name the extension, and no frame from one was seen in the tab)";
   }
 
   private _notifyTabLink(tabId: number): void {
@@ -244,6 +276,8 @@ export class BrowserModel {
     } else if (method === "Target.detachedFromTarget" && childSessionId) {
       tabSession.childSessions.delete(childSessionId);
     }
+    const extension = extensionInEvent(method, params);
+    if (extension) state.extensionFrame = extension;
     const sessionId = source.sessionId || tabSession.sessionId;
     this._emit({ sessionId, method, params });
     if (!source.sessionId) this._trackUrl(tabSession, method, params);
@@ -482,6 +516,9 @@ export class BrowserModel {
     const now = Date.now();
     const recent = state.lastDetachAt !== undefined && now - state.lastDetachAt < REATTACH_COOLDOWN_MS;
     state.lastDetachAt = now;
+    if (state.extensionFrame) {
+      this._log(`tab ${tabId} showed a frame from extension ${state.extensionFrame} before the debugger let go`);
+    }
     if (recent) {
       this._log(`tab ${tabId} detached again within ${REATTACH_COOLDOWN_MS}ms; waiting for the extension to ask for it back`);
     } else state.removalTimer = setTimeout(() => {

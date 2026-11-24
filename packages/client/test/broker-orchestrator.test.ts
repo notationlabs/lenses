@@ -28,7 +28,7 @@ import type {
   InterceptDelta,
   SnapshotOptions,
 } from "../src/browser-backend.js";
-import { TabClosed } from "../src/browser-backend.js";
+import { SignInRequired, TabClosed } from "../src/browser-backend.js";
 
 const capture = (body: string): InterceptedResponse => ({
   url: `https://example.com/${body}`,
@@ -248,6 +248,20 @@ describe("broker orchestration", () => {
       return { backend, fetches, presence };
     };
     const result = (frames: BrokerFrame[]) => frames.find((frame) => frame.type === "result");
+
+    it("reports a site found signed out beside a lost tab as needs_auth that names no tab", async () => {
+      const backend = new FakeBackend("cdp");
+      backend.onBind = () => { throw new SignInRequired(login); };
+      const frames: BrokerFrame[] = [];
+      await createBrokerOrchestrator(backend).handle(
+        { type: "call", id: "keep-alive", spec: signInSpec(), params: {}, timeoutMs: 500 },
+        (frame) => frames.push(frame)
+      );
+      const found = result(frames) as Extract<BrokerFrame, { type: "result" }>;
+      expect(found).toMatchObject({ result: { kind: "outcome", name: "needs_auth", value: { url: login } }, authReplaySafe: true });
+      expect(found.result).not.toHaveProperty("tab");
+      expect(found).not.toHaveProperty("tabDisconnected");
+    });
 
     it("a retry neither binds, fetches nor looks for the tab while it is on the login pages", async () => {
       const { backend, fetches, presence } = signingIn(login);

@@ -72,6 +72,26 @@ export class TabDisconnected extends Error {
   }
 }
 
+/**
+ * The site is signed out, found from a tab Lenses controls while the site's
+ * sign-in tab is detached from the debugger. The user may be signing in in
+ * that tab, so the check stopped before loading the site's sign-in page.
+ */
+export class SignInRequired extends Error {
+  constructor(
+    /** The sign-in page the site sent the check to. */
+    readonly url: string
+  ) {
+    super(`the site is signed out; it sent a sign-in check to ${url}`);
+  }
+}
+
+/** The lens a sign-in wait is for: its URL, and whether a page needs the user. */
+export interface SignInCheck {
+  target: string;
+  needsUser(page: { url: string; title: string }): Promise<boolean>;
+}
+
 /** How a call picks its tab; shared by bind and the auth-retry presence check. */
 export interface TabChoice {
   /** An explicit broker tab id from an earlier result. */
@@ -194,7 +214,12 @@ export interface BrowserBackend {
     origin: string,
     onExit: (reason: "moved" | "closed" | "cancelled") => void,
     /** Reattach a gate whose URL moved during an earlier authentication attempt. */
-    resume?: boolean
+    resume?: boolean,
+    /**
+     * What the wait needs to check the sign-in from another tab while the
+     * sign-in tab is detached from the debugger.
+     */
+    check?: SignInCheck
   ): Promise<{ update(expiresAt: number, count: number): void; dispose(): void } | undefined>;
   bind(request: BindRequest): Promise<BrowserSession>;
   /** `need`: the call ended at a page that needs the user, with this needs_* outcome. */

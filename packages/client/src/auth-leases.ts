@@ -1,17 +1,24 @@
 import type { BrokerOrchestrator } from "./broker-orchestrator.js";
+import type { SignInCheck } from "./browser-backend.js";
 
 type Exit = "moved" | "closed" | "unavailable" | "cancelled" | "expired" | "poll";
 const AUTH_POLL_MS = 1_000;
 type Prompt = { update(expiresAt: number, count: number): void; dispose(): void };
-type Watch = (origin: string, target: string, onExit: (reason: Exit) => void, resume: boolean) => Promise<Prompt | undefined>;
+type Watch = (
+  origin: string,
+  target: string,
+  onExit: (reason: Exit) => void,
+  resume: boolean,
+  check?: SignInCheck
+) => Promise<Prompt | undefined>;
 
 type Waiter = { expiresAt: number; resolve: (reason: Exit) => void; timer: ReturnType<typeof setTimeout>; poll: ReturnType<typeof setTimeout>; cleanup?: () => void };
 type Group = { waiters: Set<Waiter>; prompt?: Prompt; done: boolean; last?: string };
 
 /** Broker and browser tests use the same adapter, including retry reattachment. */
 export function createBrokerAuthLeases(orchestrator: Pick<BrokerOrchestrator, "watchAuthGate">) {
-  return createAuthLeases((origin, target, onExit, resume) =>
-    orchestrator.watchAuthGate(origin, target, onExit, resume)
+  return createAuthLeases((origin, target, onExit, resume, check) =>
+    orchestrator.watchAuthGate(origin, target, onExit, resume, check)
   );
 }
 
@@ -37,7 +44,14 @@ export function createAuthLeases(watch: Watch) {
       else owners.set(origin, count - 1);
       disposeIdle(origin);
     },
-    wait(origin: string, target: string, expiresAt: number, signal?: AbortSignal, resume = false): Promise<Exit> {
+    wait(
+      origin: string,
+      target: string,
+      expiresAt: number,
+      signal?: AbortSignal,
+      resume = false,
+      check?: SignInCheck
+    ): Promise<Exit> {
       if (expiresAt <= Date.now()) return Promise.resolve("expired");
       if (signal?.aborted) return Promise.resolve("cancelled");
       let group = groups.get(origin);
@@ -45,7 +59,7 @@ export function createAuthLeases(watch: Watch) {
         group = { waiters: new Set(), done: false };
         groups.set(origin, group);
         const own = group;
-        void watch(origin, target, (reason) => finish(reason), resume).then((prompt) => {
+        void watch(origin, target, (reason) => finish(reason), resume, check).then((prompt) => {
           if (!prompt) { finish("unavailable"); return; }
           if (own.done) { prompt.dispose(); return; }
           own.prompt = prompt;

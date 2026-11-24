@@ -27,7 +27,8 @@ import type {
   InterceptDelta,
   TabChoice,
 } from "./browser-backend.js";
-import { AuthPageUnavailable, TabClosed, TabDisconnected } from "./browser-backend.js";
+import type { SignInCheck } from "./browser-backend.js";
+import { AuthPageUnavailable, SignInRequired, TabClosed, TabDisconnected } from "./browser-backend.js";
 
 const MAX_HTTP_BODY_CHARS = 512 * 1024;
 
@@ -65,7 +66,8 @@ export interface BrokerOrchestrator {
     origin: string,
     target: string,
     onExit: (reason: "moved" | "closed" | "cancelled") => void,
-    resume?: boolean
+    resume?: boolean,
+    check?: SignInCheck
   ): Promise<{ update(expiresAt: number, count: number): void; dispose(): void } | undefined>;
 }
 
@@ -345,6 +347,10 @@ export function createBrokerOrchestrator(
         return { kind: "error", code: "tab_closed", message: error.message };
       }
       if (error instanceof TabDisconnected) return disconnectedOutcome(message.spec, error);
+      if (error instanceof SignInRequired) {
+        progress(`signed out: the site sent a sign-in check to ${error.url}`);
+        return gateOutcome(message.spec, error.url);
+      }
       throw error;
     } finally {
       if (session) {
@@ -429,11 +435,11 @@ export function createBrokerOrchestrator(
 
   return {
     busy: () => backgroundCall,
-    async watchAuthGate(origin, target, onExit, resume = false) {
+    async watchAuthGate(origin, target, onExit, resume = false, check) {
       if (backend.available() && (resume || await backend.findAuthGate(origin))) {
         // A multi-page login can move the kept tab before the retry finishes.
         // Reattach only for that retry, not for a later unrelated auth wait.
-        const prompt = await backend.watchAuthGate?.(origin, onExit, resume);
+        const prompt = await backend.watchAuthGate?.(origin, onExit, resume, check);
         if (prompt) return prompt;
       }
       await readyBackend();
@@ -442,7 +448,7 @@ export function createBrokerOrchestrator(
       // openAuthGate opens a replacement only when the site has no kept,
       // detached, or reused tab left, and the fresh watch shows it.
       if (!await backend.openAuthGate?.(origin, target)) return undefined;
-      return backend.watchAuthGate?.(origin, onExit, false);
+      return backend.watchAuthGate?.(origin, onExit, false, check);
     },
     async handle(message, emit, options = {}) {
       if (backgroundCall) {

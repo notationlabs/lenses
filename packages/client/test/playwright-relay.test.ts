@@ -178,9 +178,31 @@ describe("Playwright CDP relay", () => {
     expect(links).toEqual(["1:connected", "1:disconnected", "1:connected"]);
     expect(logs).toContain("reattach tab 1 (extension retry)");
     expect(logs).toContain(
-      "reattach tab 1 failed: Cannot access a chrome-extension:// URL of different extension"
+      "reattach tab 1 failed: Cannot access a chrome-extension:// URL of different extension" +
+        " (Chrome does not name the extension, and no frame from one was seen in the tab)"
     );
     expect(logs).toContain("reattached tab 1");
+  });
+
+  it("logs the extension whose frame was in a tab when the debugger let go of it", async () => {
+    const { model, logs, tab } = detachableModel();
+    await model.enableAutoAttach();
+    await model.createTarget("https://bank.example/login");
+    const passwordManager = "aeblfdkhhhdcdjpifhhbdiojplfjncoa";
+
+    // A password manager's inline menu frame starts loading in the sign-in page.
+    model.onDebuggerEvent({ tabId: 1 }, "Network.requestWillBeSent", {
+      request: { url: `chrome-extension://${passwordManager}/inline/menu/menu.html` },
+    });
+    model.onDebuggerDetach({ tabId: 1 });
+    model.onTabCreated(tab);
+    await vi.waitFor(() => expect(model.tabLink(1)?.lastError).toBeDefined());
+
+    expect(logs).toContain(`tab 1 showed a frame from extension ${passwordManager} before the debugger let go`);
+    expect(logs).toContain(
+      "reattach tab 1 failed: Cannot access a chrome-extension:// URL of different extension" +
+        ` (the last frame from another extension seen in the tab was chrome-extension://${passwordManager})`
+    );
   });
 
   it("re-attaches a blocked tab on a sign-in wait's retry, never a tab out of the group", async () => {

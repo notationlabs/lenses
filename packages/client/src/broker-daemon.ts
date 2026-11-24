@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { WebSocket, WebSocketServer } from "ws";
-import { expandUrl, urlOrigin, type LensBridgeRequest } from "@notation/lenses-core";
+import { expandUrl, pageNeedsUser, urlOrigin, type LensBridgeRequest } from "@notation/lenses-core";
 import { createBrokerAuthLeases } from "./auth-leases.js";
 import {
   createBrokerOrchestrator,
@@ -486,7 +486,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           authLeases.retain(origin);
         }
         if (attempt === 0) reply({ type: "progress", id: message.id, message: `waiting for sign-in at ${origin}` });
-        const reason = await authLeases.wait(origin, target, authExpiresAt, cancelled.signal, resumeGate);
+        const spec = message.spec;
+        const params = message.params;
+        const reason = await authLeases.wait(origin, target, authExpiresAt, cancelled.signal, resumeGate, {
+          target,
+          needsUser: (page) => pageNeedsUser(spec, page, params).catch(() => false),
+        });
         if (reason !== "unavailable") resumeGate = true;
         if (client.readyState === WebSocket.OPEN && reason === "expired") {
           reply({ type: "progress", id: message.id, message: "sign-in wait expired" });

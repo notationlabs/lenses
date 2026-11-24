@@ -45,10 +45,18 @@ When a client restarts a stale broker, the extension ungroups existing tabs on d
 
 In `cdp-host.ts`, `watchAuthGate` debounces main-frame `framenavigated` origin or pathname changes for 750ms before emitting a move exit.
 
-A sign-in tab the debugger has lost is handled in three ways:
+Chrome detaches the debugger from a whole tab when another extension's frame loads in it, such as a password manager's inline menu. Chrome refuses to attach it again while the frame is there. Playwright Extension 0.6.0 reports a detached tab's URL only once: after one failed attach, it sends nothing more about the tab. Lenses therefore cannot see where a lost tab is, and a lost tab does not stand in for the site's sign-in state.
 
-- While a wait watches the tab, each retry asks the relay to attach it again, at most once every `SIGN_IN_RETRY_MS` (3000ms). When the attach succeeds, the retry reads the tab's current URL instead of the URL it was last seen at.
-- When no wait watches the tab and it has been detached for `DETACHED_REUSE_LIMIT_MS` (5 minutes), a `tab: "reuse"` call leaves it behind and opens a tab of its own.
+A sign-in or reuse tab the debugger has lost is handled as follows:
+
+- A call that no wait covers, made within `LOST_SIGN_IN_MS` (5 minutes) of the detach, loads its target in a background tab of its own. The tab shares the profile's cookies. If the site is signed in, the call runs there and the tab replaces the lost one. If the site sends the load to a page the lens's `needs_*` rule matches, the call returns `needs_auth` with that page's URL and no `tab`.
+- While a wait watches the lost tab, the wait checks the sign-in the same way: straight away, then every `SIGN_IN_CHECK_MS` (10000ms). When a check finds the site signed in, the wait ends and the call retries in the checked tab.
+- While a wait watches the tab, each retry also asks the relay to attach the lost tab again, at most once every `SIGN_IN_RETRY_MS` (3000ms). When the attach succeeds, the retry reads the tab's current URL instead of the URL it was last seen at.
+- After `LOST_SIGN_IN_MS`, a call that no wait covers leaves the lost tab behind and opens a tab of its own, which may load the sign-in page.
 - When a resumed wait finds that its tab has closed or left the group, the broker calls `openAuthGate`. This opens a replacement tab only if the origin has no kept, detached or reused tab left, and the new wait brings it to the front.
+
+The background tab never loads a sign-in page while the user may be signing in elsewhere. `guardSignIn` turns on Puppeteer request interception and aborts each main-frame navigation whose URL the lens's `needs_*` rule matches, before the request is sent. The site still receives the request for the lens URL (HL answers it with a 302 to its login page), but it never renders a sign-in step for the check. This matters for sites such as HL, whose second login step asks for different characters of a secret each time it is shown.
+
+When a reattach fails with Chrome's "different extension" error, the relay logs the ID of the last `chrome-extension://` frame, target or request it saw in the tab's debugger events. Chrome's error does not name the extension.
 
 `showAuthBanner` injects a closed Shadow DOM banner marked `[data-lenses-auth]` via `evaluateOnNewDocument`, keyed per tab so detached-debugger leftovers update in place.
