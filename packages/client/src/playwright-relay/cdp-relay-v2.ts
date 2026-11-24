@@ -44,6 +44,10 @@ export class ExtensionProtocolV2 {
     return this._model.refreshAttach(tabId);
   }
 
+  closeTab(tabId: number): Promise<void> {
+    return this._model.closeTab(tabId);
+  }
+
   onTabLinkChange(listener: (tabId: number, link: TabLink) => void): void {
     this._model.onTabLinkChange(listener);
   }

@@ -133,6 +133,11 @@ export class CDPRelayServer {
     return this._handler.refreshAttach(tabId);
   }
 
+  /** Close a tab Lenses has given up on, whether or not the debugger holds it. */
+  closeTab(tabId: number): Promise<void> {
+    return this._handler.closeTab(tabId);
+  }
+
   onTabLinkChange(listener: (tabId: number, link: TabLink) => void): void {
     this._handler.onTabLinkChange(listener);
   }

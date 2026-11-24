@@ -100,6 +100,12 @@ export interface CdpTransport {
   retryAttach?(key: string): Promise<TabLink | undefined>;
   /** Attach an attached tab afresh, when its debugger session stopped answering. */
   refreshAttach?(key: string): Promise<TabLink | undefined>;
+  /**
+   * Close a keyed tab, attached or not. Used for a site's tab Lenses has left
+   * behind: a signed-in page left open and never reloaded can sign the whole
+   * site out when its own idle timer runs out (HL does, after 15 minutes).
+   */
+  closeTab?(key: string): Promise<void>;
   onTabLinkChange?(listener: (key: string, link: TabLink) => void): () => void;
   /**
    * Whether a sign-in wait paints the Lenses banner into the page. On unless
@@ -562,6 +568,12 @@ export function createCdpBackend(
     }
   }
 
+  /** Forget a site's tab and close it, so it cannot sign the site out from behind. */
+  function abandonTab(origin: string, key: string): void {
+    forgetTab(origin, key);
+    void transport.closeTab?.(key).catch(() => {});
+  }
+
   /**
    * A sign-in or reuse tab of the origin that the debugger lost less than
    * LOST_SIGN_IN_MS ago. The user may be signing in there, and Lenses cannot
@@ -595,7 +607,7 @@ export function createCdpBackend(
   function replaceLostTab(origin: string, lost: string, page: Page, { reuse = false, gate = false } = {}): void {
     const kept = keptGates.get(lost);
     const wasReused = reuseKeys.get(origin) === lost;
-    forgetTab(origin, lost);
+    abandonTab(origin, lost);
     if (reuse || wasReused) rememberReuse(origin, page);
     // The tab never was at a sign-in page, so an auth retry finds it has left
     // the gate: the retry may reload it, and it blocks no other call.
@@ -748,8 +760,8 @@ export function createCdpBackend(
     // site in a tab of its own.
     if (recorded !== undefined && link?.state === "disconnected" && !watchedGateOrigins.has(origin) &&
         link.detachedAt !== undefined && Date.now() - link.detachedAt >= LOST_SIGN_IN_MS) {
-      log(`reuse ${origin}: tab ${recorded} has been detached from the debugger since ${new Date(link.detachedAt).toISOString()}; leaving it behind`);
-      forgetTab(origin, recorded);
+      log(`reuse ${origin}: tab ${recorded} has been detached from the debugger since ${new Date(link.detachedAt).toISOString()}; closing it`);
+      abandonTab(origin, recorded);
       recorded = undefined;
     }
     if (recorded !== undefined) {
@@ -764,8 +776,11 @@ export function createCdpBackend(
       }
       log(`reuse ${origin}: tab ${recorded} ${found ? `left the site (${found.url()})` : "is gone"}; forgetting it`);
       // The tab is closed, out of the group, or the user took it elsewhere:
-      // forget it rather than hijack it.
+      // forget it rather than hijack it. A tab that is only out of the group
+      // (the extension reconnected) may still be open on the site, so it is
+      // closed; one the user took to another site is left alone.
       reuseKeys.delete(origin);
+      if (!found) void transport.closeTab?.(recorded).catch(() => {});
     }
     // Adopt an open tab on the origin, preferring the user's sign-in tab.
     const candidates = (await current.pages()).filter(

@@ -978,9 +978,16 @@ describe("tabs the debugger loses", () => {
     expect(next.created).toBe(true);
   });
 
-  it("leaves a reused tab behind once it has been detached too long and no wait watches it", async () => {
+  it("closes a reused tab once it has been detached too long and no wait watches it", async () => {
     const chrome = relayChrome();
-    const host = createCdpBackend(() => {}, chrome.transport as never);
+    const closed: string[] = [];
+    const transport = {
+      ...chrome.transport,
+      async closeTab(key: string) {
+        closed.push(key);
+      },
+    };
+    const host = createCdpBackend(() => {}, transport as never);
     const first = await host.bind(reuse(`${origin}/login`));
     await host.finish(first, "keep");
 
@@ -993,6 +1000,8 @@ describe("tabs the debugger loses", () => {
     const next = await host.bind(reuse());
     expect(next.tab).toBe("t101");
     expect(next.created).toBe(true);
+    // Left open, a signed-in page would sign the site out when its idle timer ran out.
+    expect(closed).toEqual(["100"]);
   });
 
   it("asks for a detached sign-in tab back while a wait watches it, and reports where it is", async () => {

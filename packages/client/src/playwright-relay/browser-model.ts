@@ -65,6 +65,9 @@ type TabState = {
   extensionFrame?: string;
 };
 
+/** A handed-over tab now holds a different page than the one the last broker kept. */
+class TargetChanged extends Error {}
+
 const EXTENSION_URL = /^chrome-extension:\/\/([a-p]{32})\//;
 
 /** The extension id in a debugger event's frame, target or request URL, if any. */
@@ -192,6 +195,18 @@ export class BrowserModel {
       state.lastError = error instanceof Error ? error.message : String(error);
       this._log(`reattach tab ${tabId} failed: ${state.lastError}${this._blockedBy(state)}`);
     }
+  }
+
+  /**
+   * Close a tab Lenses has given up on, attached or not. chrome.tabs.remove
+   * needs no debugger, so it reaches a tab the debugger lost. A tab already
+   * closed is not an error.
+   */
+  async closeTab(tabId: number): Promise<void> {
+    this._log(`close tab ${tabId}`);
+    await this._removeTab(tabId).catch((error) => {
+      this._log(`close tab ${tabId} failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
   private _blockedBy(state: TabState): string {
@@ -339,6 +354,9 @@ export class BrowserModel {
     if (state?.expectedTargetId === undefined || state.session) return;
     this._tabs.delete(tabId);
     this._log(`handed-over tab ${tabId} not adopted: ${error instanceof Error ? error.message : String(error)}`);
+    // Still the page Lenses kept, but no broker will reload it again, and a signed-in page left
+    // idle can sign its site out. A tab that now holds another page is the user's, and stays.
+    if (!(error instanceof TargetChanged)) void this.closeTab(tabId);
   }
 
   async enableAutoAttach(): Promise<void> {
@@ -446,7 +464,7 @@ export class BrowserModel {
       if (this._tabs.get(tabId) !== state) throw new Error(`Tab ${tabId} closed while attaching`);
       const expected = state.expectedTargetId;
       if (expected !== undefined && result?.targetInfo?.targetId !== expected) {
-        throw new Error(`tab ${tabId} is no longer target ${expected}`);
+        throw new TargetChanged(`tab ${tabId} is no longer target ${expected}`);
       }
       state.expectedTargetId = undefined;
 

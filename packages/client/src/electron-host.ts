@@ -212,6 +212,7 @@ export function createElectronTransport(host: ElectronHost): CdpTransport {
     tabLink: (key) => relay?.model.tabLink(Number(key)),
     retryAttach: async (key) => relay?.model.retryAttach(Number(key)),
     refreshAttach: async (key) => relay?.model.refreshAttach(Number(key)),
+    closeTab: async (key) => relay?.model.closeTab(Number(key)),
     onTabLinkChange(listener) {
       linkListeners.add(listener);
       return () => linkListeners.delete(listener);

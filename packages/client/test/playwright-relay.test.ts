@@ -282,6 +282,24 @@ describe("Playwright CDP relay", () => {
     expect(commands).toContainEqual({ method: "chrome.debugger.detach", params: [{ tabId: 9 }] });
     expect(logs).toContain("handed-over tab 9 not adopted: tab 9 is no longer target target-9");
     expect(emitted.map((row) => row.params?.targetInfo?.targetId)).toEqual(["target-4"]);
+    // Tab 9 now holds someone else's page, so it stays open.
+    expect(commands.some((c) => c.method === "chrome.tabs.remove")).toBe(false);
+  });
+
+  it("closes a handed-over tab it cannot attach, so no broker leaves it idle", async () => {
+    const commands: { method: string; params: any }[] = [];
+    const model = new BrowserModel(async (method, params) => {
+      commands.push({ method, params });
+      if (method === "chrome.debugger.attach") throw new Error("Tab 9 is not owned by this client");
+      return undefined;
+    });
+    model.connectOverCDP(() => {});
+    await model.adoptTabs([{ tabId: 9, targetId: "target-9" }]);
+    await model.enableAutoAttach();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(model.tabLink(9)).toBeUndefined();
+    expect(commands).toContainEqual({ method: "chrome.tabs.remove", params: [9] });
   });
 
   it("does not retry a tab that left the group", async () => {
