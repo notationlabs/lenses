@@ -450,6 +450,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           broadcastStatus();
           try {
             let intercepted: Extract<BrokerFrame, { type: "result" }> | undefined;
+            let deferredReply: Extract<BrokerFrame, { type: "result" }> | undefined;
             // The orchestrator waits the full waitMs of an observe. A wait past
             // the client's deadline would hold the queue after it gave up.
             const work: typeof message = message.type === "observe"
@@ -465,16 +466,25 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
                     frame.result.kind === "outcome" && frame.result.name === "needs_auth" && frame.authReplaySafe) {
                   authExpiresAt ||= Date.now() + authLeaseMs;
                   intercepted = frame;
+                } else if (frame.type === "result" && authLeaseMs === 0 &&
+                    frame.result.kind === "outcome" && frame.result.name === "needs_auth") {
+                  discardAt = originOf(message);
+                  deferredReply = frame;
                 } else {
-                  if (frame.type === "result" && authLeaseMs === 0 &&
-                      frame.result.kind === "outcome" && frame.result.name === "needs_auth") {
-                    discardAt = originOf(message);
-                  }
                   reply(frame);
                 }
               },
-              { authRetry: attempt > 0, retry: retryState }
+              { authRetry: attempt > 0, retry: retryState, abortSignIn: message.type === "call" && authLeaseMs === 0 }
             );
+            // Close a no-wait call's sign-in tab before releasing the queue:
+            // deferring to a later queue turn leaves the login page open behind
+            // other queued calls long enough for the user to start signing in.
+            if (discardAt !== undefined && !authLeases.busy(discardAt)) {
+              const discard = discardAt;
+              discardAt = undefined;
+              await orchestrator.discardAuthGates(discard).catch(() => {});
+            }
+            if (deferredReply) reply(deferredReply);
             return intercepted;
           } finally {
             activeCall = undefined;

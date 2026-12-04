@@ -822,6 +822,54 @@ export function createCdpBackend(
     }
   }
 
+  function forgetPage(origin: string, page: Page): void {
+    const key = transport.tabKey?.(page);
+    if (key !== undefined) forgetTab(origin, key);
+    else if (reuseTabs.get(origin) === page) {
+      reuseTabs.delete(origin);
+      reuseKeys.delete(origin);
+    }
+  }
+
+  /**
+   * Load `target` on `page`, aborting any main-frame request to a page
+   * `request.holdAt` matches when `request.abortSignIn` is set. When a
+   * sign-in redirect is aborted, the tab is forgotten and closed (when
+   * `closeOnAbort` is true) and `SignInRequired` is thrown so the login page
+   * never renders.
+   */
+  async function loadGuarded(
+    current: Browser,
+    page: Page,
+    target: string,
+    request: BindRequest,
+    closeOnAbort: boolean
+  ): Promise<boolean> {
+    if (!request.abortSignIn || !request.holdAt) {
+      return loadBound(current, page, target, request);
+    }
+    const guard = await guardSignIn(page, request.holdAt);
+    let navigated = false;
+    let failure: unknown;
+    try {
+      navigated = await loadBound(current, page, target, request);
+    } catch (error) {
+      failure = error;
+    } finally {
+      await guard.disarm();
+    }
+    const blocked = guard.blocked();
+    if (blocked !== undefined) {
+      const origin = urlOrigin(target);
+      log(`${origin}: signed out; the site sent the call to ${blocked}`);
+      forgetPage(origin, page);
+      if (closeOnAbort) await closeCreated(page);
+      throw new SignInRequired(blocked);
+    }
+    if (failure !== undefined) throw failure;
+    return navigated;
+  }
+
   function makeSession(
     page: Page,
     created: boolean,
@@ -829,7 +877,11 @@ export function createCdpBackend(
     target: string,
     loadTimeoutMs: number,
     atAuthGate?: boolean,
-    { pinned = false, inPage = false }: { pinned?: boolean; inPage?: boolean } = {}
+    {
+      pinned = false,
+      inPage = false,
+      abortSignIn,
+    }: { pinned?: boolean; inPage?: boolean; abortSignIn?: BindRequest["holdAt"] } = {}
   ): CdpSession {
     let documentRevision = 0;
     let loading = false;
@@ -878,10 +930,24 @@ export function createCdpBackend(
         assertOpen(session);
         const guarded = guardWanted.has(page);
         if (guarded) await guardDownloads(page, true);
-        return performSteps(page, steps, async () => {
-          await navigateFresh(page, target, loadTimeoutMs, inPage);
+        let blocked: string | undefined;
+        const result = await performSteps(page, steps, async () => {
+          const signInGuard = abortSignIn ? await guardSignIn(page, abortSignIn) : undefined;
+          let failure: unknown;
+          try {
+            await navigateFresh(page, target, loadTimeoutMs, inPage);
+          } catch (error) {
+            failure = error;
+          } finally {
+            await signInGuard?.disarm();
+          }
+          blocked = signInGuard?.blocked();
+          if (blocked !== undefined) throw new SignInRequired(blocked);
+          if (failure !== undefined) throw failure;
           if (guarded) await guardDownloads(page, true);
         });
+        if (blocked !== undefined) throw new SignInRequired(blocked);
+        return result;
       },
       async snapshot(options) {
         assertOpen(session);
@@ -1370,13 +1436,14 @@ export function createCdpBackend(
           : false;
         if (held) log(`holding tab at ${chosen.url()}: it is part-way through sign-in`);
         if (request.target !== undefined && !request.existingOnly && !held) {
-          navigated = await loadBound(current, chosen, target, request);
+          navigated = await loadGuarded(current, chosen, target, request, request.reuse === true);
         }
         // Sign-in has just taken the tab somewhere new; the app may still be rendering it.
         if (request.existingOnly) await settleReady(chosen, request);
         return makeSession(chosen, false, navigated, target, request.loadTimeoutMs, atAuthGate, {
           pinned: true,
           inPage: request.inPage,
+          abortSignIn: request.abortSignIn ? request.holdAt : undefined,
         });
       }
       if (request.target === undefined) throw new Error("bind needs a target or a tab");
@@ -1386,11 +1453,12 @@ export function createCdpBackend(
         const atAuthGate = authGateState(existing, request);
         let navigated = false;
         if (!request.existingOnly || request.navigation === "fresh") {
-          navigated = await loadBound(current, existing, request.target, request);
+          navigated = await loadGuarded(current, existing, request.target, request, false);
         }
         if (request.existingOnly && !navigated) await settleReady(existing, request);
         return makeSession(existing, false, navigated, request.target, request.loadTimeoutMs, atAuthGate, {
           inPage: request.inPage,
+          abortSignIn: request.abortSignIn ? request.holdAt : undefined,
         });
       }
       if (request.existingOnly) throw new AuthPageUnavailable("auth retry has no open target tab");
@@ -1401,18 +1469,21 @@ export function createCdpBackend(
       // Register before loading: a slow sign-in redirect must not orphan the tab.
       if (request.reuse) rememberReuse(urlOrigin(request.target), page);
       try {
-        await loadBound(current, page, request.target, request);
+        await loadGuarded(current, page, request.target, request, true);
       } catch (error) {
         // A reused tab is kept for the origin's next call, and a detached one
         // for the sign-in wait (a call with no auth lease leaves it open until
         // the next wait on the origin); any other tab has no session to close
         // it, so it is closed here.
-        if (!request.reuse && !(error instanceof TabDisconnected)) await closeCreated(page);
+        if (!(error instanceof SignInRequired) && !request.reuse && !(error instanceof TabDisconnected)) {
+          await closeCreated(page);
+        }
         throw error;
       }
       return makeSession(page, true, true, request.target, request.loadTimeoutMs, undefined, {
         pinned: request.reuse === true,
         inPage: request.inPage,
+        abortSignIn: request.abortSignIn ? request.holdAt : undefined,
       });
     },
     async finish(

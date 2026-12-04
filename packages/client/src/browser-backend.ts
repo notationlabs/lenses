@@ -120,6 +120,12 @@ export interface BindRequest extends TabChoice {
    * so the call reports the outcome instead of disturbing the form.
    */
   holdAt?(page: { url: string; title: string }): Promise<boolean>;
+  /**
+   * The call will not wait for sign-in: abort any main-frame navigation to a
+   * page `holdAt` matches before it is sent, close the tab, and throw
+   * `SignInRequired` instead of rendering a sign-in page.
+   */
+  abortSignIn?: boolean;
   /** Capture response bodies up to this size while bound; a file lens reads larger ones. */
   maxBodyBytes?: number;
   /**

@@ -58,7 +58,7 @@ export interface BrokerOrchestrator {
   handle(
     message: Exclude<LensBridgeRequest, { type: "control" }>,
     emit: (frame: BrokerFrame) => void,
-    options?: { authRetry?: boolean; retry?: AuthRetryState }
+    options?: { authRetry?: boolean; retry?: AuthRetryState; abortSignIn?: boolean }
   ): Promise<void>;
   /** Browser work that outlived its caller deadline; new calls must not overlap it. */
   busy(): { id: string; type: "call" | "observe"; lens?: string; startedAt: number } | undefined;
@@ -109,7 +109,8 @@ export function createBrokerOrchestrator(
     mutation?: MutationTracker,
     authRetry = false,
     onPerformStarted: () => void = () => {},
-    retry?: AuthRetryState
+    retry?: AuthRetryState,
+    abortSignIn = false
   ): Promise<LensResult> {
     // The client timeout covers the complete call, including recorder setup
     // and final capture; screenshot RPCs must use its remaining budget rather
@@ -230,6 +231,7 @@ export function createBrokerOrchestrator(
         ...(inPage ? { inPage } : {}),
         ...(message.spec.ready ? { ready: expandTemplate(message.spec.ready, message.params) } : {}),
         holdAt: (page) => pageNeedsUser(message.spec, page, message.params),
+        ...(abortSignIn && !authRetry && !choice.tab ? { abortSignIn: true } : {}),
         ...(fileLens ? { maxBodyBytes, blockDownloads: true } : {}),
         loadTimeoutMs,
         existingOnly: authRetry,
@@ -482,7 +484,7 @@ export function createBrokerOrchestrator(
             : undefined;
         const work =
           message.type === "call"
-            ? call(message, progress, mutation, options.authRetry, () => { performStarted = true; }, options.retry)
+            ? call(message, progress, mutation, options.authRetry, () => { performStarted = true; }, options.retry, options.abortSignIn)
             : observe(message, progress);
         const result =
           message.type === "call"

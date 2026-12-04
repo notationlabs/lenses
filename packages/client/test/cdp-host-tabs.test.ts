@@ -73,7 +73,16 @@ class SpaPage extends EventEmitter {
       });
     });
   }
-  async reload() { this.reloads += 1; }
+  async reload() {
+    this.reloads += 1;
+    if (!this.site) return;
+    const hops = this.site.hops(this.currentUrl);
+    for (const hop of hops) {
+      if (this.interception && (await this.intercept(hop)) === "abort") throw new Error(`net::ERR_ABORTED at ${hop}`);
+      this.site.served.push(hop);
+    }
+    this.currentUrl = hops.at(-1)!;
+  }
   /** Selectors the rendered page currently matches. */
   present = new Set<string>();
   /** A debugger session that never reports the page's JavaScript context: evaluates hang. */
@@ -1154,6 +1163,33 @@ describe("tabs the debugger loses", () => {
       const next = await host.bind({ ...reuse(target), holdAt: needsUser });
       expect(next).toMatchObject({ tab: "t102", created: false });
       expect(chrome.browser.newPage).toHaveBeenCalledTimes(3);
+    });
+
+    it("aborts a sign-in redirect before loading the login page when abortSignIn is set", async () => {
+      const site = new BankSite();
+      const chrome = relayChrome(site);
+      const host = createCdpBackend(() => {}, chrome.transport as never);
+
+      const failure = await host
+        .bind({ ...reuse(target), holdAt: needsUser, abortSignIn: true })
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(SignInRequired);
+      expect(failure).toMatchObject({ url: login });
+      expect(chrome.tabs.get("100")!.closed).toBe(true);
+      expect(signInPagesServed(site, 0)).toEqual([]);
+
+      // Signed in: reads the site, then aborts a fresh reload once signed out.
+      site.signedIn = true;
+      const signedIn = await host.bind({ ...reuse(target), inPage: false, holdAt: needsUser, abortSignIn: true });
+      expect(signedIn).toMatchObject({ tab: "t101", created: true });
+      expect(chrome.tabs.get("101")!.interception).toBe(false);
+      site.signedIn = false;
+      const reloadFailure = await signedIn
+        .perform([{ navigate: "fresh" }])
+        .catch((error: unknown) => error);
+      expect(reloadFailure).toBeInstanceOf(SignInRequired);
+      expect(reloadFailure).toMatchObject({ url: login });
+      expect(signInPagesServed(site, 0)).toEqual([]);
     });
   });
 });

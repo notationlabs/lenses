@@ -183,7 +183,40 @@ describe("broker per-call loop", () => {
     caller.send(writeCall("signed-out"));
 
     await vi.waitFor(() => expect(result(caller, "signed-out")).toBeDefined());
-    await vi.waitFor(() => expect(orchestrator.discarded).toEqual(["https://example.com"]));
+    expect(orchestrator.discarded).toEqual(["https://example.com"]);
+  });
+
+  it("closes a no-wait call's sign-in tabs before the next queued call runs", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstDone = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const orchestrator = await start(async (message, emit) => {
+      order.push(`handle:${message.id}`);
+      if (message.id === "signed-out") {
+        await firstDone;
+        emit({ type: "result", id: message.id, result: { kind: "outcome", name: "needs_auth", value: null, resolver: "dom" } });
+        return;
+      }
+      emit({ type: "result", id: message.id, result: { kind: "value", value: null, resolver: "dom" } });
+    });
+    const baseDiscard = orchestrator.discardAuthGates;
+    orchestrator.discardAuthGates = async (origin) => {
+      order.push(`discard:${origin}`);
+      await baseDiscard(origin);
+    };
+    const caller = await client();
+
+    caller.send(writeCall("signed-out"));
+    caller.send(writeCall("queued-behind"));
+    await vi.waitFor(() => expect(order).toEqual(["handle:signed-out"]));
+    releaseFirst();
+
+    await vi.waitFor(() => expect(result(caller, "queued-behind")).toBeDefined());
+    expect(order).toEqual([
+      "handle:signed-out",
+      "discard:https://example.com",
+      "handle:queued-behind",
+    ]);
   });
 
   it("closes the site's sign-in tabs when a sign-in wait runs out", async () => {
