@@ -13,7 +13,7 @@
     "@pokit/core": "^1.0.2",
     "@pokit/terminal": "^1.0.2",
     "pok-plugins": "github:djgrant/pok-plugins",
-    "pokit": "^0.5.1",
+    "pokit": "^0.5.2",
     "zod": "^4.4.3"
   }
 }
