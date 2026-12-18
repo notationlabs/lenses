@@ -6,6 +6,8 @@ export default defineConfig({
   appName: 'lenses',
   plugins: [
     release({
+      // `pok changeset` records changes and `pok version` consumes them.
+      changesets: true,
       // The source packages remain separate private workspaces. One bundled
       // package is the complete public surface and the only publishable unit.
       packages: [

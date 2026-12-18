@@ -9,6 +9,7 @@
   },
   "packageManager": "pnpm@11.17.0",
   "devDependencies": {
+    "@changesets/cli": "^2.31.1",
     "@notation/lenses-core": "workspace:*",
     "@pokit/core": "^1.0.2",
     "@pokit/terminal": "^1.0.2",
